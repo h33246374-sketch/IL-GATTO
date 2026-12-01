@@ -2128,9 +2128,9 @@ const inOpening = g => !!g.opening && g.opening.stage!=='done';
 const dayReady = g => require(!inOpening(g),'Сначала завершите Ночь 0');
 const MODES={tournament:10,8:8,10:10,12:12};
 const tournament = g => !!g && (g.config.mode??'tournament')==='tournament';
-const bestMoveMode = g => tournament(g)||g?.config?.mode==='10';
 // Mafia House game flow, with user-selected timing settings.
-const ROLE_CHECK_MS=10000;
+const ROLE_CHECK_MS=15000;
+const FOUL_NOMINATION_SECONDS=10;
 const OPENING_DURATIONS={mafia:60000,sheriff:20000,seating:30000};
 const critical = players => {
  const mafia=players.filter(black).length, red=players.length-mafia;
@@ -2156,7 +2156,7 @@ function createGame({names=[],roles=[],title='',foulLimit=4,demo=false,openingNi
  require(seats&&roles.length===seats&&roles.every(r=>Object.hasOwn(ROLES,r))&&roles.filter(r=>r==='don').length===1&&roles.filter(r=>r==='sheriff').length===1&&roles.filter(r=>r==='mafia').length===mafia,`Нужны дон, шериф и мафия ×${mafia}`);
  require(+foulLimit===4,'Удаление — на четвёртом фоле');
  const players=roles.map((role,i)=>({id:i+1,name:String(names[i]||`Игрок ${i+1}`).slice(0,40),role,fouls:0,out:null}));
- const g={version:1,id:globalThis.crypto?.randomUUID?.()||`game-${Date.now()}-${Math.random().toString(36).slice(2)}`,title:String(title||'Клубная игра').slice(0,80),titleProvided:!!title,startedAt:Date.now(),endedAt:null,winner:null,demo,config:{foulLimit:+foulLimit,mode,ruleset:'mafiahouse-base',timingVersion:2,foulSpeechVersion:1},players,rounds:[makeRound(1,1,players)],notes:'',timer:{duration:60000,remaining:60000,deadline:null}};
+ const g={version:1,id:globalThis.crypto?.randomUUID?.()||`game-${Date.now()}-${Math.random().toString(36).slice(2)}`,title:String(title||'Клубная игра').slice(0,80),titleProvided:!!title,startedAt:Date.now(),endedAt:null,winner:null,demo,config:{foulLimit:+foulLimit,mode,ruleset:'mafiahouse-base',timingVersion:3,foulSpeechVersion:2},players,rounds:[makeRound(1,1,players)],notes:'',timer:{duration:60000,remaining:60000,deadline:null}};
  if(openingNight){g.opening={stage:'mafia'};resetOpeningTimer(g);}
  else if(tournament(g))round(g).critical=critical(players);
  resetStopwatch(g);
@@ -2199,9 +2199,9 @@ function toggleStopwatch(g){
 }
 const departure = g => g.departures?.[0]||null;
 function bestMoveAllowed(g,p){
- // The first shooting victim forfeits Best Move if two players left earlier.
- return bestMoveMode(g)&&!!p&&p.out?.reason==='night'&&p.out.night!==false&&p.out.day===1&&
-  g.players.filter(other=>other.id!==p.id&&other.out&&other.out.day<=1).length<2;
+ if(!tournament(g)||p?.out?.reason!=='night'||p.out.night===false||p.out.day!==1)return false;
+ const shot=g.rounds.find(r=>r.day===1)?.night.shot;
+ return shot===undefined||shot===p.id;
 }
 function bestMoveRemaining(g,now=Date.now()){
  const s=departure(g);if(s?.stage!=='bestMove')return 0;
@@ -2292,6 +2292,20 @@ function finish(g,result) {
  g.winner=result;g.endedAt=Date.now();pauseTimer(g);pauseStopwatch(g);pauseCheckTimer(g);if(inOpening(g))pauseOpeningTimer(g);
 }
 function resolveWinner(g){const w=winner(g);if(w&&!g.winner)finish(g,w);return w;}
+function voteRecordingStarted(r){
+ return r.voteStarted??(Object.keys(r.voteTotals??{}).length>0||r.candidates.length>1&&Object.keys(r.votes).length>0);
+}
+function cancelVoteAfterExclusion(g){
+ const r=round(g),farewell=departure(g);
+ if(farewell){
+  if(farewell.stage==='speech'){
+   if(r.stage==='night')g.skipVoteDay=r.day+1;
+   else r.skipVote=true;
+  }
+  return;
+ }
+ if(!inOpening(g)&&(['speeches','defense'].includes(r.stage)||r.stage==='voting'&&!voteRecordingStarted(r)))r.skipVote=true;
+}
 function eliminate(g,id,reason,where=phase(g)) {
  const p=player(g,id); require(!p.out,'Игрок уже выбыл'); require(Object.hasOwn(REASONS,reason),'Неизвестная причина');
  p.out={reason,...where};
@@ -2299,9 +2313,7 @@ function eliminate(g,id,reason,where=phase(g)) {
  if(where.day===0||!where.night||reason!=='night')p.bestMoveEligible=false;
  if(reason==='fouls'){
   (g.exclusions??=[]).push({id:p.id,...where,fourth:p.fouls>=4});
-  const r=round(g);
-  if(inOpening(g)||(!where.night&&['speeches','voting','defense','raise'].includes(r.stage)))r.skipVote=true;
-  else g.skipVoteDay=r.day+1;
+  cancelVoteAfterExclusion(g);
  }
  record(g,id,reason==='fouls'&&p.fouls>=4?'Четвёртый фол · исключён':REASONS[reason],where);
  if(reason!=='fouls'){g.departures??=[];g.departures.push({playerId:+id,stage:p.bestMoveEligible&&reason==='night'&&bestMoveAllowed(g,p)?'bestMove':'speech',elapsed:0,since:null});pauseTimer(g);pauseStopwatch(g);}
@@ -2313,26 +2325,28 @@ function excludeDeparted(g,id){
  p.disqualified=true;
  (g.exclusions??=[]).push({id:p.id,...where,afterExit:true});
  record(g,p.id,'Исключён после выбытия',where);
+ if(departure(g)?.stage==='speech')cancelVoteAfterExclusion(g);
  if(g.departures?.some(s=>s.playerId===p.id))endDeparture(g,p);
+}
+function nextMinuteSpeechDay(g,p){
+ const r=round(g);
+ if(inOpening(g))return r.day;
+ if(r.stage!=='speeches')return r.day+1;
+ const index=r.order.indexOf(p.id);
+ const clock=index===r.speech?g.timer:r.speechTimers?.[`speeches:${p.id}`];
+ const spoke=index<r.speech||p.activity?.some(a=>a.day===r.day&&!a.night&&a.text==='Речь');
+ const started=r.startedSpeeches?.includes(p.id)||clock&&(clock.deadline!=null||clock.remaining<clock.duration);
+ return spoke||started?r.day+1:r.day;
 }
 function foul(g,id) {
  require(!g.winner||departure(g),'Игра уже завершена');const wasFinished=!!g.winner;g.config.foulLimit=4;
  const p=player(g,id);require(!p.out,'Игрок уже выбыл');p.fouls++;
  if(p.fouls<4)record(g,id,`Фол ${p.fouls}`);
  if(p.fouls===3){
-  const where=phase(g),r=round(g);
-  // The player keeps this session's speech. The next session carries the
-  // nomination/pass restriction; at 3–4 alive, the current speech is 30 s.
-  p.thirdFoulDay=where.day;
-  p.muteDay=where.day+1;
-  const order=r.stage==='defense'?r.candidates:r.order;
-  const currentSpeaker=!where.night&&!inOpening(g)&&['speeches','defense'].includes(r.stage)&&order[r.speech]===p.id;
-  if(currentSpeaker&&r.stage==='speeches'&&[3,4].includes(alive(g).length)){
-   const before=g.timer.duration,left=remaining(g),used=Math.max(0,before-left);
-   const limit=Math.min(before,30000),wasRunning=g.timer.deadline!==null;
-   g.timer={duration:limit,remaining:Math.max(0,limit-used),deadline:wasRunning?Date.now()+Math.max(0,limit-used):null};
-   if(r.speechTimers)delete r.speechTimers[`speeches:${p.id}`];
-  }
+  const r=round(g);
+  p.thirdFoulDay=phase(g).day;
+  p.muteDay=nextMinuteSpeechDay(g,p);
+  if(p.muteDay===r.day&&!inOpening(g)&&r.stage==='speeches'&&r.order[r.speech]===p.id&&!departure(g))resetTimer(g,FOUL_NOMINATION_SECONDS);
  }
  if(p.fouls>=4){
   const r=round(g);eliminate(g,id,'fouls');
@@ -2341,7 +2355,6 @@ function foul(g,id) {
    if(!inOpening(g)&&!departure(g)&&['speeches','defense'].includes(r.stage)){
     const current=(r.stage==='defense'?r.candidates:r.order)[r.speech];
     if(current===+id)nextSpeaker(g);
-    else if(current&&player(g,current).muteDay===r.day&&g.timer.duration!==speechSeconds(g,current)*1000)resetTimer(g,speechSeconds(g,current));
    }
   }
  }
@@ -2393,6 +2406,7 @@ function restoreLegacyActivity(g){
  delete g.events;
 }
 function upgradeRules(g){
+ const oldTimingVersion=g.config.timingVersion??0;
  if(!g.config.timingVersion){
   if(inOpening(g)){
    const old=g.openingTimer, duration=openingDuration(g);
@@ -2403,7 +2417,7 @@ function upgradeRules(g){
   g.config.timingVersion=1;
  }
  // Version 2 migrates existing countdowns instead of resetting running matches.
- // Preserve time already elapsed on the previous 75s and 15s limits.
+ // Preserve time already elapsed on the previous 75s opening limit.
  if(g.config.timingVersion<2){
   if(inOpening(g)&&g.opening.stage==='mafia'){
    const old=g.openingTimer;
@@ -2412,19 +2426,20 @@ function upgradeRules(g){
    const running=old?.deadline!=null&&left>0;
    g.openingTimer={duration:OPENING_DURATIONS.mafia,remaining:left,deadline:running?Date.now()+left:null};
   }
-  if(g.checkTimer){
-   const old=g.checkTimer;
-   const elapsed=Math.max(0,15000-checkRemaining(g));
-   const left=Math.max(0,ROLE_CHECK_MS-elapsed);
-   const running=old.deadline!=null&&left>0;
-   g.checkTimer={remaining:left,deadline:running?Date.now()+left:null};
-  }
   g.config.timingVersion=2;
+ }
+ if(oldTimingVersion<3){
+  if(oldTimingVersion===2&&g.checkTimer&&!g.winner&&round(g).stage==='night'&&['don','sheriff'].includes(nightStep(g))){
+   const left=Math.min(ROLE_CHECK_MS,checkRemaining(g)+(ROLE_CHECK_MS-10000));
+   g.checkTimer={remaining:left,deadline:g.checkTimer.deadline!=null?Date.now()+left:null};
+  }
+  g.config.timingVersion=3;
  }
  g.config.ruleset='mafiahouse-base';
  if(!g.winner&&!tournament(g)){
   const r=round(g);
   if(r.stage==='voting'&&r.voteMode==='matrix'){
+   r.voteStarted=voteRecordingStarted(r);
    r.voteTotals=Object.fromEntries(tally(g).counts.slice(0,-1).map(({id,count})=>[id,count]));
    r.voteMode='totals';
    r.votes={};
@@ -2437,6 +2452,11 @@ function upgradeRules(g){
  for(const r of g.rounds)delete r.night.awaitDon;
  for(const d of [...(g.departures||[])])if(d.stage==='protocol')endDeparture(g,player(g,d.playerId));
  restoreLegacyActivity(g);
+ const currentRound=round(g);
+ if(oldTimingVersion<3&&g.skipVoteDay===currentRound.day+1&&currentRound.stage==='night'){
+  const dayFarewellExclusion=currentRound.dayVictims.length&&g.exclusions?.some(e=>e.day===currentRound.day&&!e.night);
+  if(!dayFarewellExclusion)delete g.skipVoteDay;
+ }
  for(const p of g.players)for(const entry of (p.activity||[]))entry.text=entry.text.replace(/№\s*(?=\d)/g,'');
  for(const p of g.players){
   if(p.mutePending){
@@ -2448,14 +2468,16 @@ function upgradeRules(g){
   p.bestMoveEligible=eligible||!!p.bestMove;
   delete p.will;
  }
- if((g.config.foulSpeechVersion??0)<1){
+ if((g.config.foulSpeechVersion??0)<2){
+  const r=round(g);
   for(const p of g.players){
    const third=[...(p.activity||[])].reverse().find(a=>a.text==='Фол 3');
-   if(!third)continue;
-   p.thirdFoulDay=third.day;
-   if(!Number.isInteger(p.muteDay)||p.muteDay===third.day)p.muteDay=third.day+1;
+   p.thirdFoulDay??=third?.day;
+   if(p.out||!Number.isInteger(p.thirdFoulDay))continue;
+   if(!Number.isInteger(p.muteDay))p.muteDay=p.thirdFoulDay+1;
+   if(p.thirdFoulDay===r.day&&p.muteDay>r.day&&!third?.night)p.muteDay=nextMinuteSpeechDay(g,p);
   }
-  g.config.foulSpeechVersion=1;
+  g.config.foulSpeechVersion=2;
  }
  for(const speech of g.departures||[]){
   const p=player(g,speech.playerId);
@@ -2468,7 +2490,7 @@ function upgradeRules(g){
  }
  if(!g.winner&&!inOpening(g)&&round(g).stage==='speeches'){
   const current=round(g).order[round(g).speech];
-  if(current&&!player(g,current).out&&(player(g,current).muteDay===round(g).day||player(g,current).thirdFoulDay===round(g).day)){
+  if(current&&!player(g,current).out&&nominationOnly(g,current)){
    const limit=speechSeconds(g,current)*1000;
    if(g.timer.duration!==limit){
     const left=remaining(g),used=Math.max(0,g.timer.duration-left);
@@ -2498,7 +2520,7 @@ function showSpeakerClock(g,r,id){
  const stored=id==null?null:r.speechTimers?.[`${r.stage}:${id}`];
  if(stored&&Number.isFinite(stored.duration)&&Number.isFinite(stored.remaining)){
   const allowed=(id===null?60:speechSeconds(g,id))*1000;
-  const elapsed=Math.max(0,stored.duration-stored.remaining);
+  const elapsed=nominationOnly(g,id)&&stored.duration!==allowed?0:Math.max(0,stored.duration-stored.remaining);
   g.timer={duration:allowed,remaining:Math.max(0,allowed-elapsed),deadline:null};
  }else resetTimer(g,id==null?60:speechSeconds(g,id));
 }
@@ -2510,17 +2532,15 @@ function setSpeaker(g,id) {
  saveSpeakerClock(g,r,current);
  r.speech=order.indexOf(+id);showSpeakerClock(g,r,+id);
 }
-function speechSeconds(g,id) {
- const r=round(g),p=player(g,id),smallTable=[3,4].includes(alive(g).length);
- if(r.stage==='defense')return 30;
- if(p.muteDay===r.day)return smallTable?30:0; // next session: nomination/pass at 5+, 30 s with 3–4 alive
- if(p.thirdFoulDay===r.day&&smallTable)return 30; // current session after the third foul
- return 60;
+function nominationOnly(g,id){
+ const r=round(g);
+ return id!=null&&r.stage==='speeches'&&player(g,id).muteDay===r.day;
 }
+function speechSeconds(g,id){return nominationOnly(g,id)?FOUL_NOMINATION_SECONDS:round(g).stage==='defense'?30:60;}
 function nextSpeaker(g) {
  const r=round(g),order=r.stage==='defense'?r.candidates:r.order,current=order[r.speech];
  active(g);dayReady(g); require(['speeches','defense'].includes(r.stage),'Сейчас нет дневных речей');
- if(current&&!player(g,current).out)record(g,current,r.stage==='defense'?'Дополнительная речь':speechSeconds(g,current)?'Речь':'Кандидатура / пас · без речи');
+ if(current&&!player(g,current).out)record(g,current,r.stage==='defense'?'Дополнительная речь':nominationOnly(g,current)?'Кандидатура / пас · без речи':'Речь');
  saveSpeakerClock(g,r,current);
  let index=r.speech+1;while(index<order.length&&player(g,order[index]).out)index++;
  r.speech=index;showSpeakerClock(g,r,index<order.length?order[index]:null);
@@ -2537,13 +2557,14 @@ function nominate(g,by,target) {
 function nominateCurrent(g,target){
  const r=round(g);require(!departure(g)&&!r.skipVote,'Выставление сейчас недоступно');
  const by=r.order[r.speech];require(r.stage==='speeches'&&by,'Сейчас нет выступления игрока');
+ require(!nominationOnly(g,by)||remaining(g)>0,'Время на выставление истекло');
  nominate(g,by,target);
 }
 function candidatePass(g,target=null){
  active(g);dayReady(g);const r=round(g);
  require(r.stage==='speeches'&&!departure(g),'Сейчас недоступно');
  const id=r.order[r.speech];
- require(id&&!player(g,id).out&&speechSeconds(g,id)===0,'Сейчас есть время речи');
+ require(id&&!player(g,id).out&&nominationOnly(g,id),'Сейчас есть время речи');
  if(target!==null)nominateCurrent(g,+target);
  nextSpeaker(g);
 }
@@ -2557,24 +2578,30 @@ function speechesComplete(r){
  const order=r.stage==='defense'?r.candidates:r.order;
  return r.speech>=order.length;
 }
+function votingNominees(g){
+ const candidates=[...new Set(round(g).nominations.map(n=>n.target))].filter(id=>!player(g,id).out);
+ const live=alive(g).length,max=({10:4,8:3,6:2})[live]??live-1;
+ return candidates.slice(0,Math.max(0,max));
+}
 function beginVoting(g) {
  active(g);dayReady(g);const r=round(g);require(['speeches','defense'].includes(r.stage),'Нельзя начать голосование на этом этапе');
  require(!departure(g),'Сначала завершите последнее слово');
  require(speechesComplete(r),'Сначала завершите речи');
- if(r.stage==='speeches')r.candidates=[...new Set(r.nominations.map(x=>x.target))].filter(id=>!player(g,id).out);
+ if(r.stage==='speeches')r.candidates=votingNominees(g);
  if(r.skipVote||!r.candidates.length){toNight(g);return;}
- if(bestMoveMode(g)&&r.stage==='speeches'&&r.day===1&&r.candidates.length===1){
+ if((tournament(g)||g.config.mode==='10')&&r.stage==='speeches'&&r.day===1&&r.candidates.length===1){
   r.singleFirstDay=true;
   toNight(g);
   return;
  }
- r.stage='voting';r.votes={};r.voteTotals={};r.voteMode=tournament(g)?'matrix':'totals';resetTimer(g,60);
+ r.stage='voting';r.votes={};r.voteTotals={};r.voteStarted=false;r.voteMode=tournament(g)?'matrix':'totals';resetTimer(g,60);
  if(tournament(g)&&r.candidates.length===1)r.votes=Object.fromEntries(alive(g).map(p=>[p.id,r.candidates[0]]));
 }
 function vote(g,by,target) {
  active(g);const r=round(g);require(r.stage==='voting','Голосование ещё не началось');
  require(tournament(g)&&!r.skipVote,'Поимённое голосование недоступно');
  require(!player(g,by).out && r.candidates.includes(+target) && !player(g,target).out,'Недопустимый голос');
+ r.voteStarted=true;
  if(r.votes[by]===+target)delete r.votes[by];else r.votes[by]=+target;
 }
 function setVoteTotal(g,id,count){
@@ -2584,8 +2611,10 @@ function setVoteTotal(g,id,count){
  require(editable.some(x=>x.id===id),'Счёт голосов недоступен');
  require(Number.isInteger(count)&&count>=0&&count<=live,'Укажите число голосов от 0 до '+live);
  const otherTotal=editable.reduce((sum,x)=>sum+(x.id===id?0:x.count),0);
- require(otherTotal+count<=live,'Сумма голосов превышает число живых игроков');
+ const previous=r.voteTotals?.[id]??0;
+ require(otherTotal+count<=live||count<previous,'Сумма голосов превышает число живых игроков');
  (r.voteTotals??={})[id]=count;
+ r.voteStarted=true;
 }
 function tally(g) {
  const r=round(g),ids=alive(g).map(p=>p.id),candidates=r.candidates.filter(id=>ids.includes(id));
@@ -2593,16 +2622,19 @@ function tally(g) {
  const counts=individual
   ?candidates.map(id=>({id,count:ids.filter(by=>r.votes[by]===id).length}))
   :candidates.map(id=>({id,count:r.voteTotals?.[id]??0}));
- if(!individual&&counts.length)counts.at(-1).count=ids.length-counts.slice(0,-1).reduce((sum,x)=>sum+x.count,0);
+ const remainder=individual?0:ids.length-counts.slice(0,-1).reduce((sum,x)=>sum+x.count,0);
+ if(!individual&&counts.length)counts.at(-1).count=Math.max(0,remainder);
  const max=Math.max(0,...counts.map(x=>x.count));
- return {counts,leaders:max?counts.filter(x=>x.count===max).map(x=>x.id):[],missing:individual?ids.filter(id=>!Object.hasOwn(r.votes,id)):[]};
+ return {counts,leaders:max?counts.filter(x=>x.count===max).map(x=>x.id):[],missing:individual?ids.filter(id=>!candidates.includes(r.votes[id])):[],...(remainder<0?{overflow:true}:{})};
 }
 function endVoting(g) {
  active(g);const r=round(g);require(r.stage==='voting','Нет открытого голосования');require(!r.skipVote,'Голосование отменено: перейдите в ночь');
  const validCandidates=r.candidates.filter(id=>!player(g,id).out);
- require(validCandidates.length,'Не осталось кандидатов');
+ if(!validCandidates.length){toNight(g);return;}
+ r.candidates=validCandidates;
  const individual=tournament(g)||r.voteMode==='matrix';
  if(individual){
+  r.votes=Object.fromEntries(alive(g).filter(p=>validCandidates.includes(r.votes[p.id])).map(p=>[p.id,r.votes[p.id]]));
   // In sports Mafia, every living player must cast a vote. Any vote not
   // manually recorded is automatically assigned to the final nominee.
   const missing=tally(g).missing;
@@ -2615,6 +2647,7 @@ function endVoting(g) {
   }
  }
  const result=tally(g);
+ require(!result.overflow,'Сумма голосов превышает число живых игроков');
  if(individual)r.ballots.push({candidates:[...r.candidates],votes:{...r.votes},result:clone(result)});
  if(!tournament(g))r.voteCount=(r.voteCount??r.ballots.length)+1;
  r.result=result;r.stage='result';pauseTimer(g);
@@ -2659,10 +2692,12 @@ function endRaise(g) {
  const live=alive(g);
  const voters=tournament(g)?live.map(p=>({id:p.id,yes:!!r.raiseVotes[p.id]})):[];
  const yes=tournament(g)?voters.filter(v=>v.yes).length:r.raiseTotal??0;
+ require(yes<=live.length,'Сумма голосов превышает число живых игроков');
  const needed=Math.floor(live.length/2)+1;
- r.raiseResult={yes,needed,passed:yes>=needed,voters,candidates:[...r.candidates]};
- for(const v of voters)record(g,v.id,`Подъём ${r.candidates.map(id=>'№'+id).join(', ')}: ${v.yes?'за':'против'}`);
- if(yes>=needed){r.dayVictims=[...r.candidates];for(const id of r.candidates)eliminate(g,id,'day');}
+ const candidates=r.candidates.filter(id=>!player(g,id).out),passed=yes>=needed&&candidates.length>0;
+ r.raiseResult={yes,needed,passed,voters,candidates};
+ for(const v of voters)record(g,v.id,`Подъём ${candidates.map(id=>'№'+id).join(', ')}: ${v.yes?'за':'против'}`);
+ if(passed){r.dayVictims=[...candidates];for(const id of candidates)eliminate(g,id,'day');}
  toNight(g);resolveWinner(g);
 }
 function toNight(g) {
@@ -2724,7 +2759,7 @@ function dawn(g) {
  require(!departure(g),'Сначала завершите последнее слово');
  if(r.night.shot!==null&&!player(g,r.night.shot).out){
   const victim=player(g,r.night.shot);
-  if(bestMoveMode(g)&&r.day===1)victim.bestMoveEligible=g.players.filter(p=>p.out).length<2;
+  victim.bestMoveEligible=tournament(g)&&r.day===1;
   eliminate(g,r.night.shot,'night',{day:r.day,night:true});
  }
  r.night.resolved=true;resolveWinner(g);if(g.winner)return;
@@ -2742,7 +2777,18 @@ function dawn(g) {
 function remaining(g,now=Date.now()){return Math.max(0,g.timer.deadline===null?g.timer.remaining:g.timer.deadline-now);}
 function pauseTimer(g){g.timer.remaining=remaining(g);g.timer.deadline=null;}
 function resetTimer(g,seconds=60){g.timer={duration:seconds*1000,remaining:seconds*1000,deadline:null};}
-function toggleTimer(g){active(g);if(g.timer.deadline!==null)pauseTimer(g);else {if(!remaining(g))g.timer.remaining=g.timer.duration;g.timer.deadline=Date.now()+g.timer.remaining;}}
+function toggleTimer(g){
+ active(g);
+ if(g.timer.deadline!==null){pauseTimer(g);return;}
+ const r=round(g),id=r.order[r.speech];
+ if(nominationOnly(g,id)&&!remaining(g))return;
+ if(r.stage==='speeches'&&id!=null){
+  const started=r.startedSpeeches??=[];
+  if(!started.includes(id))started.push(id);
+ }
+ if(!remaining(g))g.timer.remaining=g.timer.duration;
+ g.timer.deadline=Date.now()+g.timer.remaining;
+}
 function validateGame(g) {
  require(g&&typeof g==='object'&&g.version===1,'Неподдерживаемый формат игры');
  require(typeof g.id==='string'&&typeof g.title==='string'&&typeof g.notes==='string'&&Number.isFinite(g.startedAt),'Повреждены данные игры');
@@ -2755,6 +2801,7 @@ function validateGame(g) {
  const validPhase=x=>Number.isInteger(x.day)&&x.day>=0&&typeof x.night==='boolean';
  require(g.players.every(p=>!p.activity||Array.isArray(p.activity)&&p.activity.every(a=>validPhase(a)&&typeof a.text==='string'))&&(!g.exclusions||Array.isArray(g.exclusions)&&g.exclusions.every(x=>validPhase(x)&&seat(x.id))),'Повреждено досье');
  require(Array.isArray(g.rounds)&&g.rounds.length>0&&g.rounds.every(r=>Number.isInteger(r.day)&&r.day>0&&['speeches','voting','result','raise','defense','night'].includes(r.stage)&&Array.isArray(r.order)&&r.order.every(seat)&&Number.isInteger(r.speech)&&Array.isArray(r.nominations)&&r.nominations.every(n=>[n.by,n.target].every(seat))&&Array.isArray(r.candidates)&&r.candidates.every(seat)&&r.votes&&typeof r.votes==='object'&&Array.isArray(r.ballots)&&Array.isArray(r.dayVictims)&&r.night&&typeof r.night==='object'&&(r.stage!=='result'||Array.isArray(r.result?.leaders))&&(r.stage!=='raise'||r.raiseVotes&&typeof r.raiseVotes==='object')&&(r.raiseTotal===undefined||validCount(r.raiseTotal))&&Object.entries(r.voteTotals??{}).every(([id,count])=>seat(+id)&&validCount(count))),'Повреждены этапы игры');
+ require(g.rounds.every(r=>(r.voteStarted===undefined||typeof r.voteStarted==='boolean')&&(r.startedSpeeches===undefined||Array.isArray(r.startedSpeeches)&&r.startedSpeeches.every(seat))),'Повреждены данные голосования или речей');
  const validResult=x=>x&&Array.isArray(x.counts)&&x.counts.every(t=>seat(t.id)&&validCount(t.count))&&Array.isArray(x.leaders)&&x.leaders.every(seat);
  require(g.rounds.every(r=>Object.entries(r.votes).every(([by,to])=>seat(+by)&&seat(to))&&r.dayVictims.every(seat)&&(r.night.shot===undefined||r.night.shot===null||seat(r.night.shot))&&['don','sheriff'].every(k=>!r.night[k]||typeof r.night[k].result==='string'&&(r.night[k].target===null||seat(r.night[k].target)))&&(!r.result||validResult(r.result))&&r.ballots.every(b=>Array.isArray(b.candidates)&&b.candidates.every(seat)&&b.votes&&typeof b.votes==='object'&&Object.entries(b.votes).every(([by,to])=>seat(+by)&&seat(to))&&validResult(b.result))&&(!r.raiseResult||Number.isInteger(r.raiseResult.yes)&&Number.isInteger(r.raiseResult.needed)&&Array.isArray(r.raiseResult.voters)&&r.raiseResult.voters.every(v=>seat(v.id)&&typeof v.yes==='boolean'))),'Повреждены голоса или ночные действия');
  require(g.players.every(p=>!p.bestMove||Array.isArray(p.bestMove.ids)&&p.bestMove.ids.length<=3&&p.bestMove.ids.every(seat)),'Повреждён лучший ход');
@@ -2768,7 +2815,7 @@ function validateGame(g) {
  require(g.winner===null||['civil','mafia','draw','stopped'].includes(g.winner),'Повреждён результат');return true;
 }
 
-return {bestMoveRemaining,pauseBestMove,toggleBestMove,resetBestMove,protocolRemaining,toggleProtocol,pauseProtocol,completeProtocol,ROLES,REASONS,MODES,clone,alive,round,black,inOpening,tournament,critical,phase,bestMoveAllowed,createGame,advanceOpening,openingDuration,openingRemaining,resetOpeningTimer,pauseOpeningTimer,toggleOpeningTimer,stopwatchElapsed,resetStopwatch,pauseStopwatch,toggleStopwatch,departure,farewellRemaining,pauseFarewell,toggleFarewell,resetFarewell,saveBestMove,completeFarewell,winner,finish,resolveWinner,eliminate,excludeDeparted,foul,upgradeRules,setSpeaker,speechSeconds,nextSpeaker,nominate,nominateCurrent,candidatePass,clearNomination,speechesComplete,beginVoting,vote,setVoteTotal,tally,endVoting,resolveVoting,canRaise,raiseVote,setRaiseTotal,endRaise,toNight,nightStep,shoot,check,resetCheckTimer,checkRemaining,pauseCheckTimer,toggleCheckTimer,shootAndContinue,recordCheck,continueNight,skipDeadCheck,dawn,remaining,pauseTimer,resetTimer,toggleTimer,validateGame};})();
+return {bestMoveRemaining,pauseBestMove,toggleBestMove,resetBestMove,protocolRemaining,toggleProtocol,pauseProtocol,completeProtocol,ROLES,REASONS,MODES,clone,alive,round,black,inOpening,tournament,critical,phase,bestMoveAllowed,createGame,advanceOpening,openingDuration,openingRemaining,resetOpeningTimer,pauseOpeningTimer,toggleOpeningTimer,stopwatchElapsed,resetStopwatch,pauseStopwatch,toggleStopwatch,departure,farewellRemaining,pauseFarewell,toggleFarewell,resetFarewell,saveBestMove,completeFarewell,winner,finish,resolveWinner,eliminate,excludeDeparted,foul,upgradeRules,setSpeaker,nominationOnly,speechSeconds,nextSpeaker,nominate,nominateCurrent,candidatePass,clearNomination,speechesComplete,votingNominees,beginVoting,vote,setVoteTotal,tally,endVoting,resolveVoting,canRaise,raiseVote,setRaiseTotal,endRaise,toNight,nightStep,shoot,check,resetCheckTimer,checkRemaining,pauseCheckTimer,toggleCheckTimer,shootAndContinue,recordCheck,continueNight,skipDeadCheck,dawn,remaining,pauseTimer,resetTimer,toggleTimer,validateGame};})();
 
 
 const $=id=>document.getElementById(id);
@@ -2952,12 +2999,12 @@ function stageNavigationLabel(action){
  if(action==='begin-vote'||action==='begin-vote-confirm'){
   if(r.stage==='defense')return name('К переголосу','To repeat vote');
   if(r.skipVote)return nightLabel();
-  const candidates=[...new Set(r.nominations.map(n=>n.target))].filter(id=>!person(g,id).out);
+  const candidates=E.votingNominees(g);
   if(!candidates.length)return nightLabel();
   if((E.tournament(g)||g.config?.mode==='10')&&r.day===1&&candidates.length===1)return nightLabel();
   return name('К голосованию','To voting');
  }
- if(action==='end-vote')return name('Завершить голосование','Finish voting');
+ if(action==='end-vote')return r.candidates.some(id=>!person(g,id).out)?name('Завершить голосование','Finish voting'):nightLabel();
  if(action==='resolve-vote'||action==='exclude-sole'){
   if(action==='exclude-sole')return farewellLabel();
   const leaders=r.result?.leaders||[];
@@ -2971,9 +3018,8 @@ function stageNavigationLabel(action){
   return name('К речам автокатастрофы','To repeat speeches');
  }
  if(action==='end-raise'){
-  const alive=E.alive(g),legacy=!E.tournament(g)&&r.raiseTotal>0&&!Object.keys(r.raiseVotes||{}).length;
-  const yes=legacy?r.raiseTotal:alive.filter(p=>r.raiseVotes[p.id]).length;
-  const eliminated=yes>alive.length/2?r.candidates:[];
+  const alive=E.alive(g),yes=E.tournament(g)?alive.filter(p=>r.raiseVotes[p.id]).length:r.raiseTotal??0;
+  const eliminated=yes>alive.length/2?r.candidates.filter(id=>!person(g,id).out):[];
   return eliminated.length?farewellLabel():nightLabel();
  }
  if(action==='night')return nightLabel();
@@ -3461,6 +3507,7 @@ const toastEnglishMessages={
  'Сначала завершите лучший ход':'Finish Best Move first',
  'Сначала завершите ночные действия':'Finish the night actions first',
  'Сумма голосов превышает число живых игроков':'More votes than active players',
+ 'Время на выставление истекло':'Nomination time expired',
  'Счёт голосов недоступен':'Vote counting is unavailable',
  'Удаление — на четвёртом фоле':'Disqualification occurs on the fourth foul',
  'Укажите до трёх номеров игроков':'Enter up to three player numbers',
@@ -3793,18 +3840,18 @@ function speakerDeck(g){
 }
 function timerPanel(g){
  const r=E.round(g),defense=r.stage==='defense',order=defense?r.candidates:r.order;
- const id=order[r.speech],p=id?person(g,id):null,done=!p,hasSpeech=!!p&&E.speechSeconds(g,id)>0,onlyNomination=!!p&&!defense&&E.speechSeconds(g,id)===0;
- const previous=order.slice(0,r.speech).filter(n=>!person(g,n).out).at(-1);
- const following=order.slice(r.speech+1).find(n=>!person(g,n).out);
- const running=g.timer.deadline!==null;
- const controls=hasSpeech?`<div class="stopwatch-controls">${button(running?'Пауза':'Старт','timer','primary','',running?'pause':'play')}${ib('reset','timer-reset','Сбросить таймер')}</div>`:'';
+ const id=order[r.speech],done=id==null,onlyNomination=E.nominationOnly(g,id);
+ const left=E.remaining(g),running=g.timer.deadline!==null;
+ const controls=`<div class="stopwatch-controls">${button(running?'Пауза':'Старт','timer','primary',onlyNomination&&left===0?'disabled':'',running?'pause':'play')}${onlyNomination?'':ib('reset','timer-reset','Сбросить таймер')}</div>`;
+ const timer=`<section class="phase-stopwatch opening-stopwatch"><output class="clock${left===0?' urgent expired':''}" id="clock">${clockMarkup(left)}</output>${controls}</section>`;
+ const canNominate=onlyNomination&&!r.skipVote&&left>0&&!r.nominations.some(n=>n.by===id);
  return `<section class="panel opening-panel stage-card day-speaker-panel" tabindex="0" aria-keyshortcuts="ArrowLeft ArrowRight" aria-label="${esc(done?tr('Круг завершён','Round complete'):onlyNomination?tr('Кандидатура / пас · игрок ','Nomination / pass · player ')+id:tr('Речь игрока ','Player speech ')+id)}">
  <div class="night-title"><h2>${done?tr('Круг завершён','Round complete'):tr('Игрок ','Player ')+id}</h2></div>
- ${hasSpeech?`<section class="phase-stopwatch opening-stopwatch"><output class="clock${E.remaining(g)===0?' urgent expired':''}" id="clock">${clockMarkup(E.remaining(g))}</output>${controls}</section>`:
-   onlyNomination?`<div class="candidate-pass-panel">
-     <div class="candidate-pass-grid" role="group" aria-label="${tr('Выбор кандидатуры','Choose a nominee')}">${E.alive(g).filter(q=>!r.nominations.some(n=>n.by===id)&&!r.nominations.some(n=>n.target===q.id)).map(q=>`<button class="candidate-pass-seat" data-action="candidate-pass-nominate" data-id="${q.id}" aria-label="${tr('Выставить игрока','Nominate player')} ${q.id}">${q.id}</button>`).join('')}</div>
+ ${onlyNomination?`<div class="candidate-pass-panel">
+     ${timer}
+     ${canNominate?`<div class="candidate-pass-grid" role="group" aria-label="${tr('Выбор кандидатуры','Choose a nominee')}">${E.alive(g).filter(q=>q.id!==id&&!r.nominations.some(n=>n.target===q.id)).map(q=>`<button class="candidate-pass-seat" data-action="candidate-pass-nominate" data-id="${q.id}" aria-label="${tr('Выставить игрока','Nominate player')} ${q.id}">${q.id}</button>`).join('')}</div>`:''}
      <div class="candidate-pass-actions">${button('Пас','candidate-pass-skip','primary wide','','check')}</div>
-     </div>`:done?'':''}
+     </div>`:done?'':timer}
  
  </section>`;
 }
@@ -3814,10 +3861,10 @@ function rosterPanel(g,{aliveOnly=false,below=false,nightMode=false,departureMod
  const nominated=[...new Set(r.nominations.map(n=>n.target))].filter(id=>!person(g,id).out);
  return `<section class="foul-panel ${below?'fouls-below':''}" aria-label="Игроки"><div class="simple-roster" data-mode="${g.config.mode}">${players.map(p=>{
   const excluded=p.out?.reason==='fouls'||p.disqualified,available=canExclude&&p.out&&!excluded;
-  const daytimeWarning=!nightMode&&(!p.out&&p.fouls===3||excluded);
+  const foulWarning=!p.out&&p.fouls===3||excluded;
   const action=p.out?'exclude-departed':nightMode&&!departureMode?'night-eliminate':nominating?'player-menu':'foul';
   const label=excluded?'исключён':available?'выбыл, можно исключить':p.out?'выбыл':nominating?'действия игрока':nightMode&&!departureMode?'исключить':'добавить фол';
-  return `<button class="foul-player ${p.out?'gone':''} ${daytimeWarning?'warning':''}" data-action="${action}" data-id="${p.id}" ${p.out&&!available?'disabled':''} aria-label="${esc(p.name)}, фолов ${p.fouls}, ${label}"><b>${p.id}</b>${!p.out?`<span class="foul-dots">${Array.from({length:4},(_,i)=>`<i class="${p.fouls>i?'on':''}"></i>`).join('')}</span>`:''}</button>`;
+  return `<button class="foul-player ${p.out?'gone':''} ${foulWarning?'warning':''}" data-action="${action}" data-id="${p.id}" ${p.out&&!available?'disabled':''} aria-label="${esc(p.name)}, фолов ${p.fouls}, ${label}"><b>${p.id}</b>${!p.out||p.fouls?`<span class="foul-dots">${Array.from({length:4},(_,i)=>`<i class="${p.fouls>i?'on':''}"></i>`).join('')}</span>`:''}</button>`;
  }).join('')}</div>${nominating&&!r.skipVote&&nominated.length?`<section class="candidates-panel" aria-label="${tr('Кто выставлен','Nominees')}"><div class="candidate-grid">${nominated.map(id=>{
  const p=person(g,id);
  const by=r.nominations.filter(n=>n.target===id).map(n=>n.by);
@@ -3827,7 +3874,7 @@ function rosterPanel(g,{aliveOnly=false,below=false,nightMode=false,departureMod
 function playerMenu(id){
  const g=game(),p=person(g,id),r=E.round(g),by=r.order[r.speech];
  if(p.out)return;
- const canNominate=!g.winner&&!E.inOpening(g)&&!E.departure(g)&&r.stage==='speeches'&&!r.skipVote&&by&&by!==id&&!r.nominations.some(n=>n.by===by&&n.target===id);
+ const canNominate=!g.winner&&!E.inOpening(g)&&!E.departure(g)&&r.stage==='speeches'&&!r.skipVote&&by&&by!==id&&(!E.nominationOnly(g,by)||E.remaining(g)>0)&&!r.nominations.some(n=>n.by===by||n.target===id);
  showSheet(esc(p.name),`<div class="player-actions">${button('Фол','foul','',`data-id="${id}"`)}${button('Выставить','nominate-current','primary',`data-id="${id}" ${canNominate?'':'disabled'}`)}</div>`);
 }
 
@@ -3860,11 +3907,14 @@ function phasePanel(g){
  if(r.stage==='result')return resultPanel(g);
  if(r.stage==='raise')return raisePanel(g);
  if(r.stage==='defense')return `<section class="panel"><div class="panel-body">${button('К голосованию','begin-vote-confirm','primary wide',E.speechesComplete(r)?'':'disabled','vote')}</div></section>`;
- return `<section class="panel day-phase"><div class="panel-body">${button('К голосованию','begin-vote-confirm','primary wide',E.speechesComplete(r)?'':'disabled','vote')}</div></section>`;
+ const complete=E.speechesComplete(r),eligible=r.nominations.filter(n=>!person(g,n.target).out).length;
+ const limit=complete?E.votingNominees(g).length:eligible;
+ const notice=limit<eligible?`<p class="notice">${tr('В голосование проходят первые выставленные игроки','The first nominated players advance')} · ${limit}/${eligible}</p>`:'';
+ return `<section class="panel day-phase"><div class="panel-body">${notice}${button('К голосованию','begin-vote-confirm','primary wide',complete?'':'disabled','vote')}</div></section>`;
 }
 function voteCountField(label,live,count,attrs='',readonly=false){
  if(readonly)return `<div class="summary-line"><span>${label}</span><output>${count}</output></div>`;
- return `<label class="summary-line"><span>${label}</span><select ${attrs}>${Array.from({length:live+1},(_,n)=>`<option value="${n}" ${n===count?'selected':''}>${n}</option>`).join('')}</select></label>`;
+ return `<label class="summary-line"><span>${label}</span><select ${attrs}>${count>live?`<option value="${count}" disabled selected>${count}</option>`:''}${Array.from({length:live+1},(_,n)=>`<option value="${n}" ${n===count?'selected':''}>${n}</option>`).join('')}</select></label>`;
 }
 function voteTotalsPanel(g,result,readonly=false){
  const live=E.alive(g).length;
@@ -3879,7 +3929,9 @@ function votingPanel(g){
  const r=E.round(g);
  if(r.skipVote)return `<section class="panel"><div class="panel-body spacer"><p class="notice">Голосование отменено после удаления за фолы.</p>${button('К ночи','night','primary wide','','moon')}</div></section>`;
  const individual=E.tournament(g);
- return `<section class="panel day-phase ${individual?'vote-matrix-stage':'vote-totals-stage'}"><div class="panel-header"><h2>${tr('За кого голосуют','Voting')}</h2></div><div class="panel-body">${individual?dayMatrix(g,r):voteTotalsPanel(g,E.tally(g))}${button('Подсчитать голоса','end-vote','primary wide','','check')}</div></section>`;
+ const totals=individual?null:E.tally(g);
+ const notice=totals?.overflow?`<p class="notice">${tr('Исправьте суммы голосов после исключения','Adjust the vote totals after the exclusion')}</p>`:'';
+ return `<section class="panel day-phase ${individual?'vote-matrix-stage':'vote-totals-stage'}"><div class="panel-header"><h2>${tr('За кого голосуют','Voting')}</h2></div><div class="panel-body">${individual?dayMatrix(g,r):voteTotalsPanel(g,totals)}${notice}${button('Подсчитать голоса','end-vote','primary wide',totals?.overflow?'disabled':'','check')}</div></section>`;
 }
 function resultPanel(g){
  const r=E.round(g),t=r.result,single=t.leaders.length===1,empty=!t.leaders.length;
@@ -3907,12 +3959,12 @@ function raiseMatrix(g,r,{readonly=false}={}){
 }
 function raisePanel(g){
  const r=E.round(g),individual=E.tournament(g),live=E.alive(g).length,yes=r.raiseTotal??0;
- const votes=individual?raiseMatrix(g,r):`<div class="vote-totals-list">${voteCountField(tr('За','For'),live,yes,'data-change="raise-total"')}${voteCountField(tr('Против','Against'),live,live-yes,'',true)}</div>`;
- return `<section class="panel day-phase ${individual?'vote-matrix-stage raise-matrix-stage':'vote-totals-stage'}"><div class="panel-header"><h2>${tr('Подъём','Raise vote')} ${r.candidates.map(id=>'№'+id).join(', ')}</h2></div><div class="panel-body">${votes}${button('Зафиксировать решение','end-raise','primary wide','','check')}</div></section>`;
+ const votes=individual?raiseMatrix(g,r):`<div class="vote-totals-list">${voteCountField(tr('За','For'),live,yes,'data-change="raise-total"')}${voteCountField(tr('Против','Against'),live,Math.max(0,live-yes),'',true)}</div>`;
+ return `<section class="panel day-phase ${individual?'vote-matrix-stage raise-matrix-stage':'vote-totals-stage'}"><div class="panel-header"><h2>${tr('Подъём','Raise vote')} ${r.candidates.map(id=>'№'+id).join(', ')}</h2></div><div class="panel-body">${votes}${button('Зафиксировать решение','end-raise','primary wide',!individual&&yes>live?'disabled':'','check')}</div></section>`;
 }
 
 function checkTimerPanel(g){
- return `<section class="phase-stopwatch check-countdown" aria-label="${esc(tr('Таймер проверки на 10 секунд','10-second check timer'))}"><output class="clock${E.checkRemaining(g)===0?' urgent expired':''}" id="check-clock">${clockMarkup(E.checkRemaining(g))}</output><div class="stopwatch-controls">${button(g.checkTimer?.deadline!=null?'Пауза':'Старт','check-timer','primary','',g.checkTimer?.deadline!=null?'pause':'play')}${ib('reset','check-reset','Сбросить таймер')}</div></section>`;
+ return `<section class="phase-stopwatch check-countdown" aria-label="${esc(tr('Таймер проверки на 15 секунд','15-second check timer'))}"><output class="clock${E.checkRemaining(g)===0?' urgent expired':''}" id="check-clock">${clockMarkup(E.checkRemaining(g))}</output><div class="stopwatch-controls">${button(g.checkTimer?.deadline!=null?'Пауза':'Старт','check-timer','primary','',g.checkTimer?.deadline!=null?'pause':'play')}${ib('reset','check-reset','Сбросить таймер')}</div></section>`;
 }
 function nightPanel(g){
  const r=E.round(g),step=E.nightStep(g);
@@ -4023,9 +4075,10 @@ function rulesView(){
  const source='<a href="https://mafiahouse.org/learning/rules" target="_blank" rel="noopener">Mafia House · Sport Mafia Rules</a>';
  return heading(en?'Game guide':'Памятка','')+`<section class="panel rule-card">
  <h2>${en?'Game flow':'Ход игры'}</h2><p>${en?'Roles → Mafia acquaintance → Sheriff acquaintance → free seating → speeches → voting → farewell → shooting → Don check → Sheriff check → morning.':'Роли → договорка → знакомство Шерифа → свободная посадка → речи → голосование → последнее слово → стрельба → Дон → Шериф → утро.'}</p>
- <h2>${en?'Timers':'Таймеры'}</h2><p>${en?'Mafia: 60 s. Sheriff acquaintance: 20 s. Free seating: 30 s. Speeches / farewell: 60 s. Defense: 30 s. Best Move: 20 s. Don and Sheriff checks: 10 s each.':'Договорка: 60 с. Знакомство Шерифа: 20 с. Свободная посадка: 30 с. Речь / последнее слово: 60 с. Переречь: 30 с. ЛХ: 20 с. Проверки Дона и Шерифа: по 10 с.'}</p>
- <h2>${en?'Rules':'Правила'}</h2><p>${en?'On Day 1, exactly one nominee skips voting and moves directly to Night 1. From later days, a single nominee is voted on normally. Every player eliminated by voting or a night kill gets a farewell before the next stage. A tie leads to repeat speeches and voting; a second tie among the same players leads to a raise vote only when the table size and day allow it. Third foul: keep the current session speech; the next session is nomination/pass. With 3–4 alive, the current speech is 30 seconds. Fourth foul: removal.':'В первый день при ровно одном кандидате голосование пропускается, игра сразу переходит к Ночи 1. Начиная со следующих дней, по одному кандидату голосуют как обычно. Каждый выбывший на голосовании или от ночного выстрела получает последнее слово перед следующим этапом. Равенство ведёт к переречам и переголосованию; повторное равенство тех же игроков — к подъёму, только когда его допускают число игроков и день. Третий фол: текущая речь сохраняется, на следующей сессии — кандидатура/пас. При 3–4 живых текущая речь длится 30 секунд. Четвёртый: удаление.'}</p>
- <p>${en?'Select three different players for Best Move. The 20-second timer can be started, paused and reset; at zero it stops until reset. Best Move is unavailable if two players already left before the first shooting victim.':'Для ЛХ выберите трёх разных игроков. Таймер на 20 секунд можно запустить, остановить и сбросить; на нуле он остановится до сброса. Если до первого убийства уже выбыли двое, ЛХ недоступен.'}</p>
+ <h2>${en?'Timers':'Таймеры'}</h2><p>${en?'Mafia: 60 s. Sheriff acquaintance: 20 s. Free seating: 30 s. Speeches / farewell: 60 s. Defense: 30 s. Best Move: 20 s. Don and Sheriff checks: 15 s each.':'Договорка: 60 с. Знакомство Шерифа: 20 с. Свободная посадка: 30 с. Речь / последнее слово: 60 с. Переречь: 30 с. ЛХ: 20 с. Проверки Дона и Шерифа: по 15 с.'}</p>
+ <h2>${en?'Rules':'Правила'}</h2><p>${en?'On Day 1, exactly one nominee skips voting and moves directly to Night 1. From later days, a single nominee is voted on normally. Every player eliminated by voting or a night kill gets a farewell before the next stage. A tie leads to repeat speeches and voting; a second tie among the same players leads to a raise vote only when the table size and day allow it. Third foul: the next regular speech is replaced by 10 seconds for a nomination or pass. A speech already started may be finished. Fourth foul: removal.':'В первый день при ровно одном кандидате голосование пропускается, игра сразу переходит к Ночи 1. Начиная со следующих дней, по одному кандидату голосуют как обычно. Каждый выбывший на голосовании или от ночного выстрела получает последнее слово перед следующим этапом. Равенство ведёт к переречам и переголосованию; повторное равенство тех же игроков — к подъёму, только когда его допускают число игроков и день. После третьего фола ближайшая ещё не начатая минутная речь заменяется 10 секундами на выставление или пас. Четвёртый фол приводит к исключению.'}</p>
+ <p>${en?'Select three different players for Best Move. The 20-second timer can be started, paused and reset; at zero it stops until reset. Best Move is tournament-only and belongs to the player shot on the first night. If the Mafia misses on that night, there is no Best Move in that game.':'Для ЛХ выберите трёх разных игроков. Таймер на 20 секунд можно запустить, остановить и сбросить; на нуле он остановится до сброса. ЛХ доступен в турнире игроку, убитому в первую игровую ночь. Если в эту ночь был промах, ЛХ в партии не проводится.'}</p>
+ <p>${en?'The first ballot admits up to four nominees with ten alive, three with eight, and two with six. At least one living player stays off the ballot. An exclusion during speeches, farewell or before recording the first vote cancels the upcoming ballot. Once vote recording begins, the ballot continues. Exclusions during night actions leave the upcoming ballot in place.':'В первое голосование проходят до четырёх кандидатов при десяти живых, до трёх при восьми и до двух при шести. Как минимум один живой игрок не попадает в бюллетень. Исключение во время речей, завещания или до начала записи голосов отменяет предстоящее голосование. После начала записи голосование продолжается. Исключение во время ночных действий сохраняет предстоящее голосование.'}</p>
  <h2>${en?'Source and settings':'Источник и настройки'}</h2><p>${source}. ${en?'The 10-player game follows this flow. Opening timings retain your settings: Sheriff 20 s and free seating 30 s. 8/12-player modes are club variants.':'Основа игры на 10 человек. Время знакомства Шерифа 20 с и свободной посадки 30 с сохранено по вашим настройкам. Режимы на 8/12 человек — клубные варианты.'}</p>
  </section>`;
 }
@@ -4436,8 +4489,8 @@ case 'foul':{const p=person(g,d.id);if(p.out||g.winner&&!E.departure(g))break;if
  case 'matrix-cell':{const r=E.round(g),by=+d.by,target=+d.target;if(r.stage==='speeches')act(g=>E.nominate(g,by,target));else if(r.stage==='voting')act(g=>E.vote(g,by,target));break;}
 case 'begin-vote-confirm':act(E.beginVoting);break;
  case 'begin-vote':act(E.beginVoting);break;
-case 'end-vote':act(g=>{E.endVoting(g);E.resolveVoting(g);});break;
- case 'exclude-sole':act(g=>{E.endVoting(g);E.resolveVoting(g);});break;
+case 'end-vote':
+ case 'exclude-sole':act(g=>{E.endVoting(g);if(E.round(g).stage==='result')E.resolveVoting(g);});break;
  case 'resolve-vote':act(E.resolveVoting);break;
  case 'raise':act(g=>E.raiseVote(g,+d.id));break;
  case 'raise-matrix-cell':act(g=>E.raiseVote(g,+d.id,d.choice==='yes'));break;
@@ -5366,6 +5419,16 @@ startStorage();
 </style>
 
 <style id="ilgatto-gameplay-adjustments">
+#app .simple-shell .foul-dots i.on{
+ width:6px!important;height:6px!important;background:var(--red);box-shadow:0 0 0 1px var(--red);
+}
+#app .simple-shell .foul-player.warning{box-shadow:inset 0 0 0 2px var(--red)!important}
+#app .simple-shell .candidate-pass-panel>.phase-stopwatch{
+ display:flex;flex-direction:row;align-items:center;justify-content:center;gap:12px;
+ padding:0!important;margin:0!important;min-height:0;
+}
+#app .simple-shell .candidate-pass-panel .clock{font-size:clamp(24px,6vw,36px)!important}
+#app .simple-shell .candidate-pass-panel .stopwatch-controls{margin:0!important}
 #app .simple-shell .vote-totals-list{
  display:grid;gap:6px;max-height:46dvh;overflow:auto;overscroll-behavior:contain;
  margin-bottom:10px;padding:6px 12px 6px 3px;scroll-padding-block:6px;
@@ -5426,6 +5489,7 @@ startStorage();
  }
  #app .simple-shell .vote-totals-stage .vote-totals-list{grid-area:totals;margin:0}
  #app .simple-shell .vote-totals-stage>.panel-body>.btn{grid-area:action;align-self:center}
+ #app .simple-shell .vote-totals-stage>.panel-body>.notice{grid-column:1/-1}
  #app .simple-shell .stage-card.best-move-stage-card .best-move-body{
   display:grid!important;grid-template-rows:minmax(32px,auto) minmax(30px,auto) auto;
  }
